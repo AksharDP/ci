@@ -102,6 +102,7 @@ jobs:
             ROOT_CHANGED: ${{ steps.areas.outputs.ROOT_CHANGED }}
             E2E_CHANGED: ${{ steps.areas.outputs.E2E_CHANGED }}
             BACKEND_BUILD_CHANGED: ${{ steps.areas.outputs.BACKEND_BUILD_CHANGED }}
+            GO_CHANGED: ${{ steps.areas.outputs.GO_CHANGED }}
             INSTALL_FILTERS: ${{ steps.filters.outputs.INSTALL_FILTERS }}
         steps:
             - name: Check the source SHA
@@ -785,11 +786,122 @@ jobs:
                   wait "$bg" || status=1
                   exit "$status"
 
+    # The Go module in go/: gofmt, go vet, staticcheck and the race-enabled tests against PostgreSQL 18 and Redis 7.
+    # It runs only when the plan reports GO_CHANGED, which source commits without a go area never do. Its result counts
+    # toward `Required validation`.
+    go:
+        name: Go module
+        needs: plan
+        if: inputs.mode == 'ci' && needs.plan.outputs.GO_CHANGED == 'true'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        permissions:
+            contents: read
+        services:
+            postgres:
+                image: postgres:18
+                env:
+                    POSTGRES_USER: postgres
+                    POSTGRES_PASSWORD: postgres
+                    POSTGRES_DB: filecube_test
+                ports: ['5432:5432']
+                options: >-
+                    --health-cmd "pg_isready -U postgres -d filecube_test"
+                    --health-interval 5s --health-timeout 3s --health-retries 30
+            redis:
+                image: redis:7
+                ports: ['6379:6379']
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s --health-timeout 3s --health-retries 30
+        env:
+            FILECUBE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/filecube_test
+            VALKEY_TEST_URL: redis://localhost:6379
+        steps:
+            - name: Create the private repository token
+              id: private
+              uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+              with:
+                  client-id: ${{ vars.PRIVATE_READER_CLIENT_ID }}
+                  private-key: ${{ secrets.PRIVATE_READER_PRIVATE_KEY }}
+                  owner: ${{ github.repository_owner }}
+                  repositories: ${{ vars.PRIVATE_REPOSITORY_NAME }}
+                  permission-contents: read
+
+            - name: Check out the private source
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  repository: ${{ github.repository_owner }}/${{ vars.PRIVATE_REPOSITORY_NAME }}
+                  ref: ${{ inputs.source_sha }}
+                  token: ${{ steps.private.outputs.token }}
+                  persist-credentials: false
+
+            - name: Set up Go
+              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+              with:
+                  go-version-file: go/go.mod
+                  cache-dependency-path: go/go.sum
+
+            - name: Check formatting
+              shell: bash
+              working-directory: go
+              run: |
+                  set -euo pipefail
+                  unformatted="$(gofmt -l .)"
+                  if [ -n "$unformatted" ]; then
+                      echo "gofmt needs to format these files:" >&2
+                      echo "$unformatted" >&2
+                      exit 1
+                  fi
+
+            - name: Vet
+              working-directory: go
+              run: go vet ./...
+
+            - name: Static analysis
+              working-directory: go
+              # staticcheck exits non-zero on any finding. Pinned to the 2026.2.2 release (module v0.8.2).
+              run: |
+                  set -euo pipefail
+                  go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+                  "$(go env GOPATH)/bin/staticcheck" ./...
+
+            - name: Set up Bun for graphile-worker's migrator
+              uses: ./.github/actions/setup-bun
+
+            - name: Prepare the test database
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  dir="$RUNNER_TEMP/graphile-worker"
+                  mkdir -p "$dir"
+                  echo '{}' > "$dir/package.json"
+                  bun add --cwd "$dir" --ignore-scripts --exact graphile-worker@0.18.0
+                  # The same call packages/db makes at deploy time: graphile-worker's own migrator installs its schema.
+                  cat > "$dir/migrate.mjs" <<'JS'
+                  import { runMigrations } from 'graphile-worker';
+
+                  const connectionString = process.env.FILECUBE_TEST_DATABASE_URL;
+                  if (!connectionString) throw new Error('FILECUBE_TEST_DATABASE_URL is required');
+                  await runMigrations({ connectionString, schema: 'graphile_worker', concurrency: 1 });
+                  console.log('graphile_worker schema installed');
+                  JS
+                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet <<'SQL'
+                  CREATE EXTENSION IF NOT EXISTS pg_trgm;
+                  CREATE EXTENSION IF NOT EXISTS btree_gin;
+                  SQL
+                  bun "$dir/migrate.mjs"
+                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet --file tools/database/schema.sql
+
+            - name: Test
+              working-directory: go
+              run: go test -race -count=1 -timeout 20m ./...
+
     # Posts the statuses to the private commit. The private repository's collect job waits for this
     # run to finish, so the artifacts above exist by then.
     report:
         name: Report statuses
-        needs: [plan, validate, e2e, real-services, scale-benchmark]
+        needs: [plan, validate, go, e2e, real-services, scale-benchmark]
         if: always() && inputs.mode == 'ci'
         runs-on: ubuntu-24.04
         timeout-minutes: 10
@@ -798,6 +910,7 @@ jobs:
         env:
             PLAN_RESULT: ${{ needs.plan.result }}
             VALIDATE_RESULT: ${{ needs.validate.result }}
+            GO_RESULT: ${{ needs.go.result }}
             E2E_RESULT: ${{ needs.e2e.result }}
         steps:
             - name: Create the status token for the private repository
@@ -831,8 +944,9 @@ jobs:
                       e2e_state=success
                   fi
                   validate_state=failure
-                  if [[ "$PLAN_RESULT" == success && "$VALIDATE_RESULT" == success ]]; then
+                  # A skipped Go job passes: it runs only when the source changes the go area.
+                  if [[ "$PLAN_RESULT" == success && "$VALIDATE_RESULT" == success && ( "$GO_RESULT" == success || "$GO_RESULT" == skipped ) ]]; then
                       validate_state=success
                   fi
                   post 'End-to-end tests' "$e2e_state" "End-to-end suite: ${E2E_RESULT}"
-                  post 'Required validation' "$validate_state" "Validation: ${VALIDATE_RESULT}"
+                  post 'Required validation' "$validate_state" "Validation: ${VALIDATE_RESULT}, Go: ${GO_RESULT}"
