@@ -243,8 +243,8 @@ jobs:
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe postgres:18 >/dev/null
-                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 valkey/valkey:8.0 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
 
             # Format and lint run on every pull request. validate.sh runs unit tests and typecheck only for changed areas.
             - name: Lint and test the selected packages
@@ -370,14 +370,14 @@ jobs:
               run: |
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe postgres:18 >/dev/null
-                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 valkey/valkey:8.0 >/dev/null
+                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
                   # Same MinIO release and image as tools/ci/storage-integration.sh.
                   docker run --detach --name minio --publish 127.0.0.1:9000:9000 \
                       --entrypoint /opt/bitnami/minio/bin/minio \
                       --env MINIO_ROOT_USER="$CACHE_STORAGE_ACCESS_KEY_ID" \
                       --env MINIO_ROOT_PASSWORD="$CACHE_STORAGE_SECRET_ACCESS_KEY" \
-                      docker.io/bitnamilegacy/minio@sha256:53bd5004cd00becde2e77708cb1f137c7b3c18ce10f79802ec9f50a9244f4530 \
+                      mirror.gcr.io/bitnamilegacy/minio@sha256:53bd5004cd00becde2e77708cb1f137c7b3c18ce10f79802ec9f50a9244f4530 \
                       server /tmp/fcbe-minio >/dev/null
                   wait_ready() {
                       local name="$1" check="$2"
@@ -484,8 +484,8 @@ jobs:
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe postgres:18 >/dev/null
-                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 valkey/valkey:8.0 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
                   wait_ready() {
                       local name="$1" check="$2"
                       for attempt in $(seq 1 30); do
@@ -575,7 +575,7 @@ jobs:
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=postgres postgres:18 >/dev/null
+                      --env POSTGRES_DB=postgres mirror.gcr.io/library/postgres:18 >/dev/null
                   for attempt in $(seq 1 30); do
                       docker exec postgres pg_isready -U fcbe -d postgres && exit 0
                       sleep 2
@@ -805,7 +805,7 @@ jobs:
             contents: read
         services:
             postgres:
-                image: postgres:18
+                image: mirror.gcr.io/library/postgres:18
                 env:
                     POSTGRES_USER: postgres
                     POSTGRES_PASSWORD: postgres
@@ -815,7 +815,7 @@ jobs:
                     --health-cmd "pg_isready -U postgres -d filecube_test"
                     --health-interval 5s --health-timeout 3s --health-retries 30
             redis:
-                image: redis:7
+                image: mirror.gcr.io/library/redis:7
                 ports: ['6379:6379']
                 options: >-
                     --health-cmd "redis-cli ping"
