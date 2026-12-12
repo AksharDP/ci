@@ -47,35 +47,6 @@ on:
                 description: Run the PostgreSQL and Valkey integration tests and the storage suite
                 type: boolean
                 default: false
-            scale_benchmark:
-                description: Run the PostgreSQL workload benchmark (full-1m can exceed the six-hour job limit)
-                type: choice
-                options: [none, smoke, full-1m]
-                default: none
-            benchmark_profile:
-                type: choice
-                options: [all, small, typical, large, xlarge, stress]
-                default: all
-            benchmark_area:
-                type: choice
-                options: [all, drive, search, stats, shares]
-                default: all
-            benchmark_iterations:
-                type: choice
-                options: ['1', '5', '20']
-                default: '5'
-            benchmark_write_rows:
-                type: choice
-                options: ['0', '10000', '100000']
-                default: '0'
-            benchmark_filenames:
-                type: choice
-                options: [synthetic, mixed-32]
-                default: synthetic
-            benchmark_derivative_percent:
-                type: choice
-                options: ['0', '25', '50', '100']
-                default: '25'
 
 run-name: CI ${{ inputs.request_id }}
 
@@ -442,7 +413,6 @@ jobs:
             contents: read
         env:
             DATABASE_URL: postgresql://fcbe:fcbe@127.0.0.1:5432/fcbe
-            BUN_PERF_POSTGRES_URL: postgresql://fcbe:fcbe@127.0.0.1:5432/fcbe
             DATABASE_SSL: 'false'
             VALKEY_CACHE_URL: redis://127.0.0.1:6379
             VALKEY_COORDINATION_URL: redis://127.0.0.1:6379
@@ -451,7 +421,6 @@ jobs:
             CACHE_STORAGE_SECRET_ACCESS_KEY: fcbe-test-secret
             CACHE_STORAGE_BUCKET: fcbe-cache
             FILECUBE_REAL_POSTGRES: '1'
-            FILECUBE_REAL_MEASUREMENTS: '1'
             FILECUBE_REAL_VALKEY: '1'
         steps:
             - name: Create the private repository token
@@ -510,171 +479,6 @@ jobs:
               shell: bash
               run: bash tools/ci/postgres-integration.sh
 
-            - name: Collect the measurement artifact
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  mkdir -p "$RUNNER_TEMP/artifacts"
-                  cp storage-tiering-measurements-*.json "$RUNNER_TEMP/artifacts/"
-
-            - name: Keep the measurement artifact for the collector
-              if: always()
-              uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-              with:
-                  name: real-services-measurements
-                  path: ${{ runner.temp }}/artifacts
-                  if-no-files-found: ignore
-                  retention-days: 1
-
-    scale-benchmark:
-        name: PostgreSQL scale benchmark
-        needs: plan
-        if: inputs.mode == 'ci' && inputs.scale_benchmark != 'none'
-        runs-on: ubuntu-24.04
-        timeout-minutes: 360
-        permissions:
-            contents: read
-        env:
-            BUN_PERF_POSTGRES_URL: postgresql://fcbe:fcbe@127.0.0.1:5432/postgres
-            DATABASE_SSL: 'false'
-            BENCHMARK_DATASET: ${{ inputs.scale_benchmark }}
-            BENCHMARK_PROFILE: ${{ inputs.benchmark_profile }}
-            BENCHMARK_AREA: ${{ inputs.benchmark_area }}
-            BENCHMARK_ITERATIONS: ${{ inputs.benchmark_iterations }}
-            BENCHMARK_WRITE_ROWS: ${{ inputs.benchmark_write_rows }}
-            BENCHMARK_FILENAMES: ${{ inputs.benchmark_filenames }}
-            BENCHMARK_DERIVATIVE_PERCENT: ${{ inputs.benchmark_derivative_percent }}
-        steps:
-            - name: Create the private repository token
-              id: private
-              uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-              with:
-                  client-id: ${{ vars.PRIVATE_READER_CLIENT_ID }}
-                  private-key: ${{ secrets.PRIVATE_READER_PRIVATE_KEY }}
-                  owner: ${{ github.repository_owner }}
-                  repositories: ${{ vars.PRIVATE_REPOSITORY_NAME }}
-                  permission-contents: read
-
-            - name: Check out the private source
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-              with:
-                  repository: ${{ github.repository_owner }}/${{ vars.PRIVATE_REPOSITORY_NAME }}
-                  ref: ${{ inputs.source_sha }}
-                  token: ${{ steps.private.outputs.token }}
-                  persist-credentials: false
-                  fetch-depth: 0
-
-            - name: Set up Bun and every workspace
-              uses: ./.github/actions/setup-bun
-              with:
-                  install-filters: '[]'
-
-            - name: Start PostgreSQL 18
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=postgres mirror.gcr.io/library/postgres:18 >/dev/null
-                  for attempt in $(seq 1 30); do
-                      docker exec postgres pg_isready -U fcbe -d postgres && exit 0
-                      sleep 2
-                  done
-                  docker logs postgres >&2
-                  exit 1
-
-            - name: Typecheck the scale tools
-              shell: bash
-              run: bun run --bun tsc --project tools/database/tsconfig.perf.json
-
-            - name: Seed the isolated PostgreSQL fixture
-              timeout-minutes: 360
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  seed_args=(--run --filename-profile "$BENCHMARK_FILENAMES" --derivative-percent "$BENCHMARK_DERIVATIVE_PERCENT")
-                  case "$BENCHMARK_DATASET" in
-                      smoke) seed_args+=(--smoke) ;;
-                      full-1m) ;;
-                      *) echo "Unknown benchmark dataset: $BENCHMARK_DATASET" >&2; exit 1 ;;
-                  esac
-                  bun tools/database/seed-local-scale-perf.ts "${seed_args[@]}" | tee "$RUNNER_TEMP/postgres-scale-seed.log"
-                  database="$(jq -Rr 'fromjson? | select(type == "object" and .database) | .database' "$RUNNER_TEMP/postgres-scale-seed.log" | tail -n 1)"
-                  [ -n "$database" ] || { echo 'Seed output did not include the fixture database name' >&2; exit 1; }
-                  echo "FIXTURE_DB=${database}" >> "$GITHUB_ENV"
-
-            - name: Measure the PostgreSQL workload
-              timeout-minutes: 360
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  export BUN_PERF_POSTGRES_URL="postgresql://fcbe:fcbe@127.0.0.1:5432/${FIXTURE_DB}"
-                  args=(--run --profile "$BENCHMARK_PROFILE" --only "$BENCHMARK_AREA" \
-                      --iterations "$BENCHMARK_ITERATIONS" --output "$RUNNER_TEMP/postgres-scale-benchmark.json")
-                  if [[ "$BENCHMARK_DATASET" == full-1m ]]; then args+=(--require-full); fi
-                  if [[ "$BENCHMARK_WRITE_ROWS" != 0 ]]; then args+=(--write-profile "$BENCHMARK_WRITE_ROWS"); fi
-                  bun tools/database/measure-scale-performance.ts "${args[@]}"
-
-            - name: Compare the rebuilt children indexes
-              timeout-minutes: 360
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  export BUN_PERF_POSTGRES_URL="postgresql://fcbe:fcbe@127.0.0.1:5432/${FIXTURE_DB}"
-                  iterations=20
-                  if [[ "$BENCHMARK_DATASET" == full-1m ]]; then iterations=100; fi
-                  bun tools/database/compare-children-index.ts --run --iterations "$iterations" \
-                      --output "$RUNNER_TEMP/children-index-comparison.json"
-
-            - name: Check the canonical scale fixture and report after comparison rollback
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  export DATABASE_URL="postgresql://fcbe:fcbe@127.0.0.1:5432/${FIXTURE_DB}"
-                  bun tools/database/check-scale-fixture.ts "$RUNNER_TEMP/postgres-scale-benchmark.json"
-
-            - name: Compare the children indexes under simultaneous reads and writes
-              timeout-minutes: 360
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  export BUN_PERF_POSTGRES_URL="postgresql://fcbe:fcbe@127.0.0.1:5432/${FIXTURE_DB}"
-                  iterations=20
-                  if [[ "$BENCHMARK_DATASET" == full-1m ]]; then iterations=100; fi
-                  bun tools/database/measure-children-index-load.ts --run --iterations "$iterations" \
-                      --output "$RUNNER_TEMP/postgres-children-index-load.json"
-
-            # Independent of the fixture: runs even when seeding or measurement failed, so its report still lands.
-            - name: Measure NOTIFY commit cost on a migrated database
-              if: always()
-              timeout-minutes: 20
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  INFISICAL_DISABLE=1 bun tools/database/measure-notify-commit.ts --run \
-                      --output "$RUNNER_TEMP/notify-commit-benchmark.json"
-
-            - name: Collect the benchmark reports
-              if: always()
-              shell: bash
-              run: |
-                  mkdir -p "$RUNNER_TEMP/artifacts"
-                  for report in postgres-scale-benchmark.json children-index-comparison.json \
-                      postgres-children-index-load.json notify-commit-benchmark.json; do
-                      [ -f "$RUNNER_TEMP/$report" ] && cp "$RUNNER_TEMP/$report" "$RUNNER_TEMP/artifacts/" || true
-                  done
-
-            - name: Keep the benchmark reports for the collector
-              if: always()
-              uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-              with:
-                  name: scale-benchmark-reports
-                  path: ${{ runner.temp }}/artifacts
-                  if-no-files-found: ignore
-                  retention-days: 1
-
-    # Dependency images for a release, one job per architecture. They hold dependencies only; the
-    # application bundles are appended to them by the release job in the private repository.
     build-deps:
         name: Dependency images (${{ matrix.arch }})
         if: inputs.mode == 'deps'
@@ -907,7 +711,7 @@ jobs:
     # run to finish, so the artifacts above exist by then.
     report:
         name: Report statuses
-        needs: [plan, validate, go, e2e, real-services, scale-benchmark]
+        needs: [plan, validate, go, e2e, real-services]
         if: always() && inputs.mode == 'ci'
         runs-on: ubuntu-24.04
         timeout-minutes: 10
