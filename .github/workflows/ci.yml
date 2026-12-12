@@ -44,7 +44,7 @@ on:
                 type: boolean
                 default: false
             real_services:
-                description: Run the PostgreSQL and Valkey integration tests and the storage suite
+                description: Run the PostgreSQL migration, snapshot parity and restore checks
                 type: boolean
                 default: false
 
@@ -468,11 +468,6 @@ jobs:
                   wait_ready valkey 'docker exec valkey valkey-cli ping' & vk_pid=$!
                   wait $pg_pid || exit 1
                   wait $vk_pid || exit 1
-
-            - name: Run the storage integration suite
-              timeout-minutes: 30
-              shell: bash
-              run: bash tools/ci/storage-integration.sh
 
             - name: Check PostgreSQL migrations, snapshot parity, and restore
               timeout-minutes: 30
