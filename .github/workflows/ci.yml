@@ -645,45 +645,34 @@ jobs:
                       go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-test-${{ matrix.shard }}-${{ runner.arch }}-
 
-            - name: Set up Bun for graphile-worker's migrator
-              uses: ./.github/actions/setup-bun
-
-            - name: Prepare the test database
+            # The tests create and drop a database each (go/internal/db/dbtest) and no data outlives the job, so
+            # PostgreSQL need not wait for the disk. They load the schema themselves; the server starts empty.
+            - name: Turn off PostgreSQL's durability
               shell: bash
               run: |
-                  set -euo pipefail
-                  dir="$RUNNER_TEMP/graphile-worker"
-                  mkdir -p "$dir"
-                  echo '{}' > "$dir/package.json"
-                  bun add --cwd "$dir" --ignore-scripts --exact graphile-worker@0.18.0
-                  # The same call packages/db makes at deploy time: graphile-worker's own migrator installs its schema.
-                  cat > "$dir/migrate.mjs" <<'JS'
-                  import { runMigrations } from 'graphile-worker';
-
-                  const connectionString = process.env.FILECUBE_TEST_DATABASE_URL;
-                  if (!connectionString) throw new Error('FILECUBE_TEST_DATABASE_URL is required');
-                  await runMigrations({ connectionString, schema: 'graphile_worker', concurrency: 1 });
-                  console.log('graphile_worker schema installed');
-                  JS
-                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet <<'SQL'
-                  CREATE EXTENSION IF NOT EXISTS pg_trgm;
-                  CREATE EXTENSION IF NOT EXISTS btree_gin;
+                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet --output /dev/null <<'SQL'
+                  ALTER SYSTEM SET fsync = off;
+                  ALTER SYSTEM SET synchronous_commit = off;
+                  ALTER SYSTEM SET full_page_writes = off;
+                  SELECT pg_reload_conf();
                   SQL
-                  bun "$dir/migrate.mjs"
-                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet --file tools/database/schema.sql
 
             - name: Test
               working-directory: go
               env:
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ strategy.job-total }}
-              # Every other package from `go list`, so a new package lands in a shard without an edit here.
+              # The packages are dealt to the shards from the most test files to the fewest, so the slow ones are spread out
+              # and start first, and a new package lands in a shard without an edit here. Most of them wait on
+              # PostgreSQL, timers or the race detector's one-second exit, so more run at once than there are cores.
               run: |
                   set -euo pipefail
-                  all="$(go list ./...)"
-                  mapfile -t packages < <(awk -v n="$SHARDS" -v i="$SHARD" 'NR % n == i - 1' <<< "$all")
+                  all="$(go list -f '{{len .TestGoFiles}} {{.ImportPath}}' ./... | sort -k1,1nr -k2)"
+                  mapfile -t packages < <(awk -v n="$SHARDS" -v i="$SHARD" '
+                      { at = (NR - 1) % (2 * n); shard = at < n ? at + 1 : 2 * n - at }
+                      shard == i { print $2 }' <<< "$all")
                   ((${#packages[@]})) || { echo 'no packages in this shard' >&2; exit 1; }
-                  go test -race -count=1 -timeout 20m "${packages[@]}"
+                  go test -race -count=1 -p 8 -timeout 20m "${packages[@]}"
 
     # Posts the statuses to the private commit. The private repository collects this run's logs and
     # artifacts once it has finished, so the artifacts above exist by then.
