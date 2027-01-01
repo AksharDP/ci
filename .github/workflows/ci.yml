@@ -439,9 +439,9 @@ jobs:
                   node node_modules/@playwright/test/cli.js install --only-shell chromium
                   wait_ready() {
                       local name="$1" check="$2"
-                      for attempt in $(seq 1 45); do
+                      for attempt in $(seq 1 180); do
                           eval "$check" && return 0
-                          sleep 2
+                          sleep 0.5
                       done
                       docker logs "$name" >&2
                       return 1
@@ -466,21 +466,21 @@ jobs:
                   E2E_BIN_DIR: ${{ runner.temp }}/e2e-bin
               run: bash tools/e2e/run.sh --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
-            # Every shard builds the same things, so one saves them.
+            # Every shard builds the same things, so one saves them: the last, which has the fewest tests.
             - name: Save the built services
-              if: success() && matrix.shard == 1 && needs.plan.outputs.GO_TREE != '' && steps.services-cache.outputs.cache-hit != 'true'
+              if: success() && matrix.shard == strategy.job-total && needs.plan.outputs.GO_TREE != '' && steps.services-cache.outputs.cache-hit != 'true'
               uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ${{ runner.temp }}/e2e-bin
                   key: ${{ steps.services-cache.outputs.cache-primary-key }}
 
-            - name: Drop what no run used for a day from the Go cache
-              if: (success() || failure()) && matrix.shard == 1 && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
+            - name: Drop what no run used for six hours from the Go cache
+              if: (success() || failure()) && matrix.shard == strategy.job-total && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
               shell: bash
-              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
+              run: find ~/.cache/go-build/?? -type f -mmin +360 -delete
 
             - name: Save the Go cache
-              if: (success() || failure()) && matrix.shard == 1 && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
+              if: (success() || failure()) && matrix.shard == strategy.job-total && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
               uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
@@ -636,10 +636,10 @@ jobs:
                   "$(go env GOPATH)/bin/staticcheck" ./...
                   wait "$vet"
 
-            - name: Drop what no run used for a day from the Go cache
+            - name: Drop what no run used for six hours from the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
               shell: bash
-              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
+              run: find ~/.cache/go-build/?? -type f -mmin +360 -delete
 
             - name: Save the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
@@ -735,10 +735,10 @@ jobs:
                           | xargs go test -race -count=1 -timeout 20m
                   fi
 
-            - name: Drop what no run used for a day from the Go cache
+            - name: Drop what no run used for six hours from the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
               shell: bash
-              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
+              run: find ~/.cache/go-build/?? -type f -mmin +360 -delete
 
             - name: Save the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
