@@ -232,15 +232,18 @@ jobs:
                   restore-keys: |
                       vitest-fs-v2-${{ runner.arch }}-${{ steps.keys.outputs.validating }}-
 
+            # In the background, with the build of the migrator, while the packages are checked. The step that uses them waits.
             - name: Start PostgreSQL 18 and Valkey 8.0
+              id: services
               if: needs.plan.outputs.RUN_VALIDATION == 'true' && (needs.plan.outputs.API_CHANGED == 'true' || needs.plan.outputs.DB_CHANGED == 'true' || needs.plan.outputs.BACKGROUND_WORKER_CHANGED == 'true' || needs.plan.outputs.ROOT_CHANGED == 'true')
               shell: bash
               run: |
-                  set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
-                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 \
+                      mirror.gcr.io/valkey/valkey:8.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  (cd go && go build -o /dev/null ./cmd/migrate) >> "$RUNNER_TEMP/services.log" 2>&1 &
 
             # Format and lint run on every pull request. validate.sh runs unit tests and typecheck only for changed areas.
             - name: Lint and test the selected packages
@@ -259,7 +262,7 @@ jobs:
 
             # Real-database suites run in their own step, so the unit suite never sees DATABASE_URL.
             - name: PostgreSQL and Valkey integration tests
-              if: always()
+              if: always() && steps.services.outcome == 'success'
               timeout-minutes: 20
               shell: bash
               env:
@@ -271,11 +274,10 @@ jobs:
                   FILECUBE_REAL_VALKEY: '1'
               run: |
                   set -euo pipefail
-                  docker inspect postgres >/dev/null 2>&1 || exit 0
                   for attempt in $(seq 1 30); do
-                      docker exec postgres pg_isready -U fcbe -d fcbe >/dev/null \
-                          && docker exec valkey valkey-cli ping >/dev/null && break
-                      [ "$attempt" -lt 30 ] || { docker logs postgres >&2; docker logs valkey >&2; exit 1; }
+                      docker exec postgres pg_isready -h 127.0.0.1 -U fcbe -d fcbe >/dev/null 2>&1 \
+                          && docker exec valkey valkey-cli ping >/dev/null 2>&1 && break
+                      [ "$attempt" -lt 30 ] || { cat "$RUNNER_TEMP/services.log" >&2; docker logs postgres >&2; exit 1; }
                       sleep 2
                   done
                   bash tools/ci/postgres-tests.sh
@@ -380,15 +382,9 @@ jobs:
               with:
                   install-filters: '[]'
 
-            # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
-            # it again, so the next one compiles and tests only what changed since.
-            - name: Set up Go for the API and worker
-              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-              with:
-                  go-version-file: go/go.mod
-                  cache: false
-
+            # The runner's Go fetches the version go.mod names into ~/go/pkg/mod, so the cache holds the toolchain too. Each
+            # job keeps its own cache, and every run that changes the Go files saves it again, so the next one compiles
+            # and tests only what changed since.
             - name: Restore the Go cache
               id: go-cache
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -396,10 +392,10 @@ jobs:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-e2e-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
+                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
                   restore-keys: |
-                      go-e2e-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
-                      go-e2e-${{ runner.arch }}-
+                      go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
+                      go-e2e-v2-${{ runner.arch }}-
 
             - name: Restore the Playwright browsers
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -440,6 +436,11 @@ jobs:
                   E2E_OUTPUT_DIR: ${{ runner.temp }}/e2e-results/output
                   E2E_JUNIT_FILE: ${{ runner.temp }}/e2e-results/junit/e2e.xml
               run: bash tools/e2e/run.sh
+
+            - name: Drop what no run used for a day from the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              shell: bash
+              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
 
             - name: Save the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
@@ -559,15 +560,9 @@ jobs:
                   token: ${{ steps.private.outputs.token }}
                   persist-credentials: false
 
-            # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
-            # it again, so the next one compiles and tests only what changed since.
-            - name: Set up Go
-              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-              with:
-                  go-version-file: go/go.mod
-                  cache: false
-
+            # The runner's Go fetches the version go.mod names into ~/go/pkg/mod, so the cache holds the toolchain too. Each
+            # job keeps its own cache, and every run that changes the Go files saves it again, so the next one compiles
+            # and tests only what changed since.
             - name: Restore the Go cache
               id: go-cache
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -576,10 +571,10 @@ jobs:
                       ~/go/pkg/mod
                       ~/.cache/go-build
                       ~/.cache/staticcheck
-                  key: go-lint-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
+                  key: go-lint-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
-                      go-lint-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
-                      go-lint-${{ runner.arch }}-
+                      go-lint-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
+                      go-lint-v2-${{ runner.arch }}-
 
             - name: Check formatting
               shell: bash
@@ -603,6 +598,11 @@ jobs:
                   go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
                   "$(go env GOPATH)/bin/staticcheck" ./...
                   wait "$vet"
+
+            - name: Drop what no run used for a day from the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              shell: bash
+              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
 
             - name: Save the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
@@ -661,15 +661,9 @@ jobs:
                   token: ${{ steps.private.outputs.token }}
                   persist-credentials: false
 
-            # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
-            # it again, so the next one compiles and tests only what changed since.
-            - name: Set up Go
-              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-              with:
-                  go-version-file: go/go.mod
-                  cache: false
-
+            # The runner's Go fetches the version go.mod names into ~/go/pkg/mod, so the cache holds the toolchain too. Each
+            # job keeps its own cache, and every run that changes the Go files saves it again, so the next one compiles
+            # and tests only what changed since.
             - name: Restore the Go cache
               id: go-cache
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -677,10 +671,10 @@ jobs:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
+                  key: go-test-v2-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
-                      go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
-                      go-test-${{ matrix.shard }}-${{ runner.arch }}-
+                      go-test-v2-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
+                      go-test-v2-${{ matrix.shard }}-${{ runner.arch }}-
 
             - name: Test
               shell: bash
@@ -703,6 +697,11 @@ jobs:
                       go list ./... | awk -v n="$SHARDS" -v i="$SHARD" 'NR % n == i - 1' \
                           | xargs go test -race -count=1 -timeout 20m
                   fi
+
+            - name: Drop what no run used for a day from the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              shell: bash
+              run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
 
             - name: Save the Go cache
               if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
