@@ -207,14 +207,14 @@ jobs:
                   restore-keys: |
                       vitest-fs-v2-${{ runner.arch }}-${{ steps.keys.outputs.validating }}-
 
-            - name: Start PostgreSQL 18 and Valkey 8.0
+            - name: Start PostgreSQL 19 and Valkey 8.0
               if: needs.plan.outputs.RUN_VALIDATION == 'true' && (needs.plan.outputs.API_CHANGED == 'true' || needs.plan.outputs.DB_CHANGED == 'true' || needs.plan.outputs.BACKGROUND_WORKER_CHANGED == 'true' || needs.plan.outputs.ROOT_CHANGED == 'true')
               shell: bash
               run: |
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:19 >/dev/null
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
 
             # Format and lint run on every pull request. validate.sh runs unit tests and typecheck only for changed areas.
@@ -367,13 +367,13 @@ jobs:
                   key: playwright-v1-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
 
             # The image pulls and Chromium's system packages take about as long as each other, so they run together.
-            - name: Install Chromium and start PostgreSQL 18, Valkey 8.0 and MinIO
+            - name: Install Chromium and start PostgreSQL 19, Valkey 8.0 and MinIO
               shell: bash
               run: |
                   set -euo pipefail
                   node node_modules/@playwright/test/cli.js install --with-deps chromium & chromium_pid=$!
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:19 >/dev/null
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
                   # Same MinIO release and image as tools/ci/storage-integration.sh.
                   docker run --detach --name minio --publish 127.0.0.1:9000:9000 \
@@ -464,13 +464,13 @@ jobs:
               with:
                   install-filters: '[]'
 
-            - name: Start PostgreSQL 18 and Valkey 8.0
+            - name: Start PostgreSQL 19 and Valkey 8.0
               shell: bash
               run: |
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:19 >/dev/null
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
                   wait_ready() {
                       local name="$1" check="$2"
@@ -584,7 +584,7 @@ jobs:
             contents: read
         services:
             postgres:
-                image: mirror.gcr.io/library/postgres:18
+                image: mirror.gcr.io/library/postgres:19
                 env:
                     POSTGRES_USER: postgres
                     POSTGRES_PASSWORD: postgres
