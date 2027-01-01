@@ -246,14 +246,14 @@ jobs:
                       go-e2e-v2-${{ runner.arch }}-
 
             # In the background, with the build of the migrator, while the packages are checked. The step that uses them waits.
-            - name: Start PostgreSQL 18 and Valkey 8.0
+            - name: Start PostgreSQL 19 and Valkey 8.0
               id: services
               if: needs.plan.outputs.RUN_VALIDATION == 'true' && (needs.plan.outputs.API_CHANGED == 'true' || needs.plan.outputs.DB_CHANGED == 'true' || needs.plan.outputs.BACKGROUND_WORKER_CHANGED == 'true' || needs.plan.outputs.ROOT_CHANGED == 'true')
               shell: bash
               run: |
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >> "$RUNNER_TEMP/services.log" 2>&1 &
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:19 >> "$RUNNER_TEMP/services.log" 2>&1 &
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 \
                       mirror.gcr.io/valkey/valkey:8.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
                   (cd go && go build -o /dev/null ./cmd/migrate) >> "$RUNNER_TEMP/services.log" 2>&1 &
@@ -358,11 +358,11 @@ jobs:
             CACHE_STORAGE_SECRET_ACCESS_KEY: fcbe-test-secret
         steps:
             # In the background while the other steps run; a later step waits for the services.
-            - name: Start PostgreSQL 18, Valkey 8.0 and MinIO
+            - name: Start PostgreSQL 19, Valkey 8.0 and MinIO
               shell: bash
               run: |
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:18 \
+                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:19 \
                       -c fsync=off -c synchronous_commit=off -c full_page_writes=off >> "$RUNNER_TEMP/services.log" 2>&1 &
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
                   # Same MinIO release and image as tools/ci/storage-integration.sh.
@@ -541,13 +541,13 @@ jobs:
               with:
                   install-filters: '[]'
 
-            - name: Start PostgreSQL 18 and Valkey 8.0
+            - name: Start PostgreSQL 19 and Valkey 8.0
               shell: bash
               run: |
                   set -euo pipefail
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
                       --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe \
-                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
+                      --env POSTGRES_DB=fcbe mirror.gcr.io/library/postgres:19 >/dev/null
                   docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
                   wait_ready() {
                       local name="$1" check="$2"
@@ -667,15 +667,15 @@ jobs:
         env:
             FILECUBE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/filecube_test
             VALKEY_TEST_URL: redis://localhost:6379
-            TEST_SERVICES: mirror.gcr.io/library/postgres:18 mirror.gcr.io/library/redis:7
+            TEST_SERVICES: mirror.gcr.io/library/postgres:19 mirror.gcr.io/library/redis:7
         steps:
             # In the background while the other steps run; the Test step waits for both. The tests create and drop a
             # database each and no data outlives the job, so PostgreSQL need not wait for the disk.
-            - name: Start PostgreSQL 18 and Redis 7
+            - name: Start PostgreSQL 19 and Redis 7
               shell: bash
               run: |
                   docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=filecube_test mirror.gcr.io/library/postgres:18 \
+                      --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=filecube_test mirror.gcr.io/library/postgres:19 \
                       -c fsync=off -c synchronous_commit=off -c full_page_writes=off > "$RUNNER_TEMP/postgres.log" 2>&1 &
                   docker run --detach --name redis --publish 127.0.0.1:6379:6379 \
                       mirror.gcr.io/library/redis:7 > "$RUNNER_TEMP/redis.log" 2>&1 &
