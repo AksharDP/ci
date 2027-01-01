@@ -232,6 +232,19 @@ jobs:
                   restore-keys: |
                       vitest-fs-v2-${{ runner.arch }}-${{ steps.keys.outputs.validating }}-
 
+            # The end-to-end job builds the migrator too, so its cache has the packages.
+            - name: Restore the Go cache for the migrator
+              if: needs.plan.outputs.RUN_VALIDATION == 'true' && (needs.plan.outputs.DB_CHANGED == 'true' || needs.plan.outputs.ROOT_CHANGED == 'true')
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ~/go/pkg/mod
+                      ~/.cache/go-build
+                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
+                  restore-keys: |
+                      go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
+                      go-e2e-v2-${{ runner.arch }}-
+
             # In the background, with the build of the migrator, while the packages are checked. The step that uses them waits.
             - name: Start PostgreSQL 18 and Valkey 8.0
               id: services
