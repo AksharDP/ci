@@ -75,6 +75,10 @@ jobs:
             BACKEND_BUILD_CHANGED: ${{ steps.areas.outputs.BACKEND_BUILD_CHANGED }}
             GO_CHANGED: ${{ steps.areas.outputs.GO_CHANGED }}
             INSTALL_FILTERS: ${{ steps.filters.outputs.INSTALL_FILTERS }}
+            GO_TREE: ${{ steps.areas.outputs.GO_TREE }}
+            E2E_TREE: ${{ steps.areas.outputs.E2E_TREE }}
+            GO_PASSED: ${{ steps.go-passed.outputs.cache-hit }}
+            E2E_PASSED: ${{ steps.e2e-passed.outputs.cache-hit }}
         steps:
             - name: Check the source SHA
               shell: bash
@@ -127,6 +131,27 @@ jobs:
                       bun tools/ci/changed-areas.mjs > "$RUNNER_TEMP/areas.env"
                   fi
                   sed 's/^export //' "$RUNNER_TEMP/areas.env" >> "$GITHUB_OUTPUT"
+
+            # The report job leaves an empty cache entry for each suite that passed, named by a hash of the files the suite
+            # covers. The same files under the same workflow are not tested again. A commit that prints no hash, and a
+            # run that asks for every area, test everything.
+            - name: Look for an earlier pass of the same Go files
+              id: go-passed
+              if: steps.areas.outputs.GO_TREE != '' && !inputs.all_areas
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/passed
+                  key: passed-go-${{ github.workflow_sha }}-${{ steps.areas.outputs.GO_TREE }}
+                  lookup-only: true
+
+            - name: Look for an earlier end-to-end pass of the same files
+              id: e2e-passed
+              if: steps.areas.outputs.E2E_TREE != '' && !inputs.all_areas
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/passed
+                  key: passed-e2e-${{ github.workflow_sha }}-${{ steps.areas.outputs.E2E_TREE }}
+                  lookup-only: true
 
             - name: Choose the dependency profile
               id: filters
@@ -298,7 +323,7 @@ jobs:
     e2e:
         name: End-to-end tests
         needs: plan
-        if: inputs.mode == 'ci' && needs.plan.outputs.E2E_CHANGED == 'true'
+        if: inputs.mode == 'ci' && needs.plan.outputs.E2E_CHANGED == 'true' && needs.plan.outputs.E2E_PASSED != 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 90
         permissions:
@@ -312,6 +337,25 @@ jobs:
             CACHE_STORAGE_ACCESS_KEY_ID: fcbe-test
             CACHE_STORAGE_SECRET_ACCESS_KEY: fcbe-test-secret
         steps:
+            # In the background while the other steps run; a later step waits for the services.
+            - name: Start PostgreSQL 18, Valkey 8.0 and MinIO
+              shell: bash
+              run: |
+                  docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
+                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:18 \
+                      -c fsync=off -c synchronous_commit=off -c full_page_writes=off >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  # Same MinIO release and image as tools/ci/storage-integration.sh.
+                  docker run --detach --name minio --publish 127.0.0.1:9000:9000 \
+                      --entrypoint /opt/bitnami/minio/bin/minio \
+                      --env MINIO_ROOT_USER="$CACHE_STORAGE_ACCESS_KEY_ID" \
+                      --env MINIO_ROOT_PASSWORD="$CACHE_STORAGE_SECRET_ACCESS_KEY" \
+                      mirror.gcr.io/bitnamilegacy/minio@sha256:53bd5004cd00becde2e77708cb1f137c7b3c18ce10f79802ec9f50a9244f4530 \
+                      server /tmp/fcbe-minio >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  # tools/e2e/run.sh starts these two.
+                  docker pull --quiet oryd/kratos:v26.2.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
+                  docker pull --quiet oryd/hydra:v26.2.0 >> "$RUNNER_TEMP/services.log" 2>&1 &
+
             - name: Create the private repository token
               id: private
               uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -337,25 +381,22 @@ jobs:
                   install-filters: '[]'
 
             # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, saved again once a day.
+            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
+            # it again, so the next one compiles and tests only what changed since.
             - name: Set up Go for the API and worker
               uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
               with:
                   go-version-file: go/go.mod
                   cache: false
 
-            - name: Date the Go cache
-              id: day
-              shell: bash
-              run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
             - name: Restore the Go cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              id: go-cache
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-e2e-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ steps.day.outputs.day }}
+                  key: go-e2e-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
                   restore-keys: |
                       go-e2e-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-e2e-${{ runner.arch }}-
@@ -366,22 +407,12 @@ jobs:
                   path: ~/.cache/ms-playwright
                   key: playwright-v1-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
 
-            # The image pulls and Chromium's system packages take about as long as each other, so they run together.
-            - name: Install Chromium and start PostgreSQL 18, Valkey 8.0 and MinIO
+            # The runner image has Chrome, and with it the system packages Chromium needs.
+            - name: Install Chromium and wait for the services
               shell: bash
               run: |
                   set -euo pipefail
-                  node node_modules/@playwright/test/cli.js install --with-deps chromium & chromium_pid=$!
-                  docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
-                      --env POSTGRES_USER=fcbe --env POSTGRES_PASSWORD=fcbe mirror.gcr.io/library/postgres:18 >/dev/null
-                  docker run --detach --name valkey --publish 127.0.0.1:6379:6379 mirror.gcr.io/valkey/valkey:8.0 >/dev/null
-                  # Same MinIO release and image as tools/ci/storage-integration.sh.
-                  docker run --detach --name minio --publish 127.0.0.1:9000:9000 \
-                      --entrypoint /opt/bitnami/minio/bin/minio \
-                      --env MINIO_ROOT_USER="$CACHE_STORAGE_ACCESS_KEY_ID" \
-                      --env MINIO_ROOT_PASSWORD="$CACHE_STORAGE_SECRET_ACCESS_KEY" \
-                      mirror.gcr.io/bitnamilegacy/minio@sha256:53bd5004cd00becde2e77708cb1f137c7b3c18ce10f79802ec9f50a9244f4530 \
-                      server /tmp/fcbe-minio >/dev/null
+                  node node_modules/@playwright/test/cli.js install chromium
                   wait_ready() {
                       local name="$1" check="$2"
                       for attempt in $(seq 1 45); do
@@ -391,13 +422,12 @@ jobs:
                       docker logs "$name" >&2
                       return 1
                   }
-                  wait_ready postgres 'docker exec postgres pg_isready -U fcbe' & pg_pid=$!
+                  wait_ready postgres 'docker exec postgres pg_isready -h 127.0.0.1 -U fcbe' & pg_pid=$!
                   wait_ready valkey 'docker exec valkey valkey-cli ping' & vk_pid=$!
                   wait_ready minio 'curl --fail --silent --max-time 2 http://127.0.0.1:9000/minio/health/live' & s3_pid=$!
                   wait $pg_pid || exit 1
                   wait $vk_pid || exit 1
                   wait $s3_pid || exit 1
-                  wait $chromium_pid || exit 1
 
             - name: Typecheck the end-to-end suite
               shell: bash
@@ -410,6 +440,15 @@ jobs:
                   E2E_OUTPUT_DIR: ${{ runner.temp }}/e2e-results/output
                   E2E_JUNIT_FILE: ${{ runner.temp }}/e2e-results/junit/e2e.xml
               run: bash tools/e2e/run.sh
+
+            - name: Save the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ~/go/pkg/mod
+                      ~/.cache/go-build
+                  key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
             - name: Keep the end-to-end results for the collector
               if: always()
@@ -496,7 +535,7 @@ jobs:
     go-lint:
         name: Go static checks
         needs: plan
-        if: inputs.mode == 'ci' && needs.plan.outputs.GO_CHANGED == 'true'
+        if: inputs.mode == 'ci' && needs.plan.outputs.GO_CHANGED == 'true' && needs.plan.outputs.GO_PASSED != 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         permissions:
@@ -521,26 +560,23 @@ jobs:
                   persist-credentials: false
 
             # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, saved again once a day.
+            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
+            # it again, so the next one compiles and tests only what changed since.
             - name: Set up Go
               uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
               with:
                   go-version-file: go/go.mod
                   cache: false
 
-            - name: Date the Go cache
-              id: day
-              shell: bash
-              run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
             - name: Restore the Go cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              id: go-cache
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
                       ~/.cache/staticcheck
-                  key: go-lint-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ steps.day.outputs.day }}
+                  key: go-lint-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
                       go-lint-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-lint-${{ runner.arch }}-
@@ -557,22 +593,31 @@ jobs:
                       exit 1
                   fi
 
-            - name: Vet
+            # staticcheck exits non-zero on any finding. Pinned to the 2026.2.2 release (module v0.8.2).
+            - name: Vet and static analysis
               working-directory: go
-              run: go vet ./...
-
-            - name: Static analysis
-              working-directory: go
-              # staticcheck exits non-zero on any finding. Pinned to the 2026.2.2 release (module v0.8.2).
+              shell: bash
               run: |
                   set -euo pipefail
+                  go vet ./... & vet=$!
                   go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
                   "$(go env GOPATH)/bin/staticcheck" ./...
+                  wait "$vet"
+
+            - name: Save the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ~/go/pkg/mod
+                      ~/.cache/go-build
+                      ~/.cache/staticcheck
+                  key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
     go:
         name: Go tests (${{ matrix.shard }})
         needs: plan
-        if: inputs.mode == 'ci' && needs.plan.outputs.GO_CHANGED == 'true'
+        if: inputs.mode == 'ci' && needs.plan.outputs.GO_CHANGED == 'true' && needs.plan.outputs.GO_PASSED != 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         # Every package is in exactly one of the two shards; see the Test step.
@@ -582,27 +627,22 @@ jobs:
                 shard: [1, 2]
         permissions:
             contents: read
-        services:
-            postgres:
-                image: mirror.gcr.io/library/postgres:18
-                env:
-                    POSTGRES_USER: postgres
-                    POSTGRES_PASSWORD: postgres
-                    POSTGRES_DB: filecube_test
-                ports: ['5432:5432']
-                options: >-
-                    --health-cmd "pg_isready -U postgres -d filecube_test"
-                    --health-interval 5s --health-timeout 3s --health-retries 30
-            redis:
-                image: mirror.gcr.io/library/redis:7
-                ports: ['6379:6379']
-                options: >-
-                    --health-cmd "redis-cli ping"
-                    --health-interval 5s --health-timeout 3s --health-retries 30
         env:
             FILECUBE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/filecube_test
             VALKEY_TEST_URL: redis://localhost:6379
+            TEST_SERVICES: mirror.gcr.io/library/postgres:18 mirror.gcr.io/library/redis:7
         steps:
+            # In the background while the other steps run; the Test step waits for both. The tests create and drop a
+            # database each and no data outlives the job, so PostgreSQL need not wait for the disk.
+            - name: Start PostgreSQL 18 and Redis 7
+              shell: bash
+              run: |
+                  docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
+                      --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=filecube_test mirror.gcr.io/library/postgres:18 \
+                      -c fsync=off -c synchronous_commit=off -c full_page_writes=off > "$RUNNER_TEMP/postgres.log" 2>&1 &
+                  docker run --detach --name redis --publish 127.0.0.1:6379:6379 \
+                      mirror.gcr.io/library/redis:7 > "$RUNNER_TEMP/redis.log" 2>&1 &
+
             - name: Create the private repository token
               id: private
               uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -622,57 +662,56 @@ jobs:
                   persist-credentials: false
 
             # setup-go keys its cache on go.sum alone and shares it between jobs, so whichever job saved first decided
-            # what every later run compiled from. Each job keeps its own, saved again once a day.
+            # what every later run compiled from. Each job keeps its own, and every run that changes the Go files saves
+            # it again, so the next one compiles and tests only what changed since.
             - name: Set up Go
               uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
               with:
                   go-version-file: go/go.mod
                   cache: false
 
-            - name: Date the Go cache
-              id: day
-              shell: bash
-              run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
             - name: Restore the Go cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              id: go-cache
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ steps.day.outputs.day }}
+                  key: go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
                       go-test-${{ matrix.shard }}-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-test-${{ matrix.shard }}-${{ runner.arch }}-
 
-            # The tests create and drop a database each (go/internal/db/dbtest) and no data outlives the job, so
-            # PostgreSQL need not wait for the disk. They load the schema themselves; the server starts empty.
-            - name: Turn off PostgreSQL's durability
-              shell: bash
-              run: |
-                  psql "$FILECUBE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 --quiet --output /dev/null <<'SQL'
-                  ALTER SYSTEM SET fsync = off;
-                  ALTER SYSTEM SET synchronous_commit = off;
-                  ALTER SYSTEM SET full_page_writes = off;
-                  SELECT pg_reload_conf();
-                  SQL
-
             - name: Test
-              working-directory: go
+              shell: bash
               env:
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ strategy.job-total }}
-              # The packages are dealt to the shards from the most test files to the fewest, so the slow ones are spread out
-              # and start first, and a new package lands in a shard without an edit here. Most of them wait on
-              # PostgreSQL, timers or the race detector's one-second exit, so more run at once than there are cores.
               run: |
                   set -euo pipefail
-                  all="$(go list -f '{{len .TestGoFiles}} {{.ImportPath}}' ./... | sort -k1,1nr -k2)"
-                  mapfile -t packages < <(awk -v n="$SHARDS" -v i="$SHARD" '
-                      { at = (NR - 1) % (2 * n); shard = at < n ? at + 1 : 2 * n - at }
-                      shard == i { print $2 }' <<< "$all")
-                  ((${#packages[@]})) || { echo 'no packages in this shard' >&2; exit 1; }
-                  go test -race -count=1 -p 8 -timeout 20m "${packages[@]}"
+                  for attempt in $(seq 1 90); do
+                      docker exec postgres pg_isready -h 127.0.0.1 -U postgres -d filecube_test >/dev/null 2>&1 \
+                          && docker exec redis redis-cli ping >/dev/null 2>&1 && break
+                      [ "$attempt" -lt 90 ] || { cat "$RUNNER_TEMP"/{postgres,redis}.log >&2; docker logs postgres >&2; exit 1; }
+                      sleep 1
+                  done
+                  if [[ -f tools/ci/go-tests.sh ]]; then
+                      bash tools/ci/go-tests.sh
+                  else
+                      # A commit from before that script.
+                      cd go
+                      go list ./... | awk -v n="$SHARDS" -v i="$SHARD" 'NR % n == i - 1' \
+                          | xargs go test -race -count=1 -timeout 20m
+                  fi
+
+            - name: Save the Go cache
+              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ~/go/pkg/mod
+                      ~/.cache/go-build
+                  key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
     # Posts the statuses to the private commit. The private repository collects this run's logs and
     # artifacts once it has finished, so the artifacts above exist by then.
@@ -730,3 +769,22 @@ jobs:
                   fi
                   post 'End-to-end tests' "$e2e_state" "End-to-end suite: ${E2E_RESULT}"
                   post 'Required validation' "$validate_state" "Validation: ${VALIDATE_RESULT}, Go tests: ${GO_RESULT}, Go checks: ${GO_LINT_RESULT}"
+
+            # See the plan job. The statuses are posted by now, so nobody waits for these.
+            - name: Mark this run's suites as passed
+              if: needs.plan.outputs.GO_TREE != ''
+              run: mkdir -p "$RUNNER_TEMP/passed" && touch "$RUNNER_TEMP/passed/ok"
+
+            - name: Remember that these Go files passed
+              if: needs.plan.outputs.GO_TREE != '' && needs.go.result == 'success' && needs.go-lint.result == 'success'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/passed
+                  key: passed-go-${{ github.workflow_sha }}-${{ needs.plan.outputs.GO_TREE }}
+
+            - name: Remember that these files passed end to end
+              if: needs.plan.outputs.E2E_TREE != '' && needs.e2e.result == 'success'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/passed
+                  key: passed-e2e-${{ github.workflow_sha }}-${{ needs.plan.outputs.E2E_TREE }}
