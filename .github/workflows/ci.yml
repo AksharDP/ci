@@ -240,7 +240,7 @@ jobs:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
+                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
                       go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-e2e-v2-${{ runner.arch }}-
@@ -336,11 +336,16 @@ jobs:
                   retention-days: 1
 
     e2e:
-        name: End-to-end tests
+        name: End-to-end tests (${{ matrix.shard }})
         needs: plan
         if: inputs.mode == 'ci' && needs.plan.outputs.E2E_CHANGED == 'true' && needs.plan.outputs.E2E_PASSED != 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 90
+        # Playwright deals the tests out, so a new one lands in a shard without an edit here. Each shard has its own stack.
+        strategy:
+            fail-fast: false
+            matrix:
+                shard: [1, 2, 3]
         permissions:
             contents: read
         env:
@@ -395,17 +400,27 @@ jobs:
               with:
                   install-filters: '[]'
 
+            # The built services. Only when the Go files or the way run.sh builds them changed is the Go cache needed.
+            - name: Restore the built services
+              id: services-cache
+              if: needs.plan.outputs.GO_TREE != ''
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/e2e-bin
+                  key: e2e-bin-v1-${{ runner.arch }}-${{ needs.plan.outputs.GO_TREE }}-${{ hashFiles('tools/e2e/run.sh') }}
+
             # The runner's Go fetches the version go.mod names into ~/go/pkg/mod, so the cache holds the toolchain too. Each
             # job keeps its own cache, and every run that changes the Go files saves it again, so the next one compiles
             # and tests only what changed since.
             - name: Restore the Go cache
               id: go-cache
+              if: steps.services-cache.outputs.cache-hit != 'true'
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ~/go/pkg/mod
                       ~/.cache/go-build
-                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.E2E_TREE || github.run_id }}
+                  key: go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-${{ needs.plan.outputs.GO_TREE || github.run_id }}
                   restore-keys: |
                       go-e2e-v2-${{ runner.arch }}-${{ hashFiles('go/go.sum') }}-
                       go-e2e-v2-${{ runner.arch }}-
@@ -414,14 +429,14 @@ jobs:
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ~/.cache/ms-playwright
-                  key: playwright-v1-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+                  key: playwright-shell-v1-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
 
             # The runner image has Chrome, and with it the system packages Chromium needs.
             - name: Install Chromium and wait for the services
               shell: bash
               run: |
                   set -euo pipefail
-                  node node_modules/@playwright/test/cli.js install chromium
+                  node node_modules/@playwright/test/cli.js install --only-shell chromium
                   wait_ready() {
                       local name="$1" check="$2"
                       for attempt in $(seq 1 45); do
@@ -448,15 +463,24 @@ jobs:
               env:
                   E2E_OUTPUT_DIR: ${{ runner.temp }}/e2e-results/output
                   E2E_JUNIT_FILE: ${{ runner.temp }}/e2e-results/junit/e2e.xml
-              run: bash tools/e2e/run.sh
+                  E2E_BIN_DIR: ${{ runner.temp }}/e2e-bin
+              run: bash tools/e2e/run.sh --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+
+            # Every shard builds the same things, so one saves them.
+            - name: Save the built services
+              if: success() && matrix.shard == 1 && needs.plan.outputs.GO_TREE != '' && steps.services-cache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/e2e-bin
+                  key: ${{ steps.services-cache.outputs.cache-primary-key }}
 
             - name: Drop what no run used for a day from the Go cache
-              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              if: (success() || failure()) && matrix.shard == 1 && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
               shell: bash
               run: find ~/.cache/go-build/?? -type f -mmin +1440 -delete
 
             - name: Save the Go cache
-              if: (success() || failure()) && steps.go-cache.outputs.cache-hit != 'true'
+              if: (success() || failure()) && matrix.shard == 1 && steps.services-cache.outputs.cache-hit != 'true' && steps.go-cache.outputs.cache-hit != 'true'
               uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
@@ -468,7 +492,7 @@ jobs:
               if: always()
               uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
               with:
-                  name: e2e-results
+                  name: e2e-results-${{ matrix.shard }}
                   path: ${{ runner.temp }}/e2e-results
                   if-no-files-found: ignore
                   retention-days: 1
